@@ -17,7 +17,8 @@ public sealed class TimeLapseForegroundService : Service
     public const string ActionStart = "com.companyname.TimeLapseApp.action.START";
     public const string ActionStop = "com.companyname.TimeLapseApp.action.STOP";
     public const string ExtraIntervalSeconds = "interval_seconds";
-    public const string ExtraUseFrontCamera = "use_front_camera";
+    public const string ExtraCameraId = "camera_id";
+    public const string ExtraCameraLabel = "camera_label";
 
     private const string ChannelId = "TimeLapseCaptureChannel";
     private const int NotificationId = 1001;
@@ -25,7 +26,6 @@ public sealed class TimeLapseForegroundService : Service
     private readonly ICaptureStateStore _stateStore = AppServices.StateStore;
     private CancellationTokenSource? _cts;
     private Task? _captureLoopTask;
-    private ICameraCaptureService? _cameraCapture;
     private IPhotoStorage? _photoStorage;
     private PowerManager.WakeLock? _wakeLock;
 
@@ -41,17 +41,18 @@ public sealed class TimeLapseForegroundService : Service
         }
 
         var interval = Math.Clamp(intent?.GetIntExtra(ExtraIntervalSeconds, 5) ?? 5, 1, 600);
-        var useFront = intent?.GetBooleanExtra(ExtraUseFrontCamera, false) ?? false;
+        var cameraId = intent?.GetStringExtra(ExtraCameraId);
+        var cameraLabel = intent?.GetStringExtra(ExtraCameraLabel) ?? "Back Camera";
 
         var current = _stateStore.Current;
-        if (current.IsRunning && current.IntervalSeconds == interval && current.UseFrontCamera == useFront)
+        if (current.IsRunning && current.IntervalSeconds == interval && current.CameraId == cameraId)
             return StartCommandResult.Sticky;
 
         if (current.IsRunning)
             StopCapture();
 
         StartInForeground(interval);
-        StartCaptureLoop(interval, useFront);
+        StartCaptureLoop(interval, cameraId, cameraLabel);
 
         return StartCommandResult.Sticky;
     }
@@ -68,26 +69,42 @@ public sealed class TimeLapseForegroundService : Service
             StartForeground(NotificationId, notification);
     }
 
-    private void StartCaptureLoop(int intervalSeconds, bool useFrontCamera)
+    private void StartCaptureLoop(int intervalSeconds, string? cameraId, string cameraLabel)
     {
         _photoStorage ??= AppServices.CreatePhotoStorage(this);
-        _stateStore.MarkStarted(intervalSeconds, useFrontCamera, _photoStorage.GetAvailableBytes());
+        _stateStore.MarkStarted(intervalSeconds, cameraId, cameraLabel, _photoStorage.GetAvailableBytes());
         AcquireWakeLock();
 
-        _cts = new CancellationTokenSource();
-        var token = _cts.Token;
-        _cameraCapture = AppServices.CreateCameraCaptureService(this);
+        var previousTask = _captureLoopTask;
+        var cts = new CancellationTokenSource();
+        _cts = cts;
+        var token = cts.Token;
 
         _captureLoopTask = Task.Run(async () =>
         {
             try
             {
-                await TakeAndRecordPhotoAsync(useFrontCamera, token).ConfigureAwait(false);
+                if (previousTask is not null)
+                {
+                    try
+                    {
+                        await previousTask.ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        // Ignore errors from the superseded loop.
+                    }
+                }
+
+                token.ThrowIfCancellationRequested();
+
+                using var cameraCapture = AppServices.CreateCameraCaptureService(this);
+                await TakeAndRecordPhotoAsync(cameraCapture, cameraId, token).ConfigureAwait(false);
 
                 using var timer = new PeriodicTimer(TimeSpan.FromSeconds(intervalSeconds));
                 while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
                 {
-                    await TakeAndRecordPhotoAsync(useFrontCamera, token).ConfigureAwait(false);
+                    await TakeAndRecordPhotoAsync(cameraCapture, cameraId, token).ConfigureAwait(false);
                 }
             }
             catch (System.OperationCanceledException)
@@ -100,17 +117,21 @@ public sealed class TimeLapseForegroundService : Service
                 _stateStore.MarkStopped();
                 StopSelf();
             }
-        }, token);
+            finally
+            {
+                cts.Dispose();
+            }
+        });
     }
 
-    private async Task TakeAndRecordPhotoAsync(bool useFrontCamera, CancellationToken token)
+    private async Task TakeAndRecordPhotoAsync(ICameraCaptureService cameraCapture, string? cameraId, CancellationToken token)
     {
-        if (_cameraCapture is null || _photoStorage is null)
+        if (_photoStorage is null)
             return;
 
         try
         {
-            var photo = await _cameraCapture.CapturePhotoAsync(useFrontCamera, token).ConfigureAwait(false);
+            var photo = await cameraCapture.CapturePhotoAsync(cameraId, token).ConfigureAwait(false);
             var availableBytes = _photoStorage.GetAvailableBytes();
             _stateStore.RecordCaptureSuccess(photo, availableBytes);
             var count = _stateStore.Current.PhotoCount;
@@ -129,13 +150,15 @@ public sealed class TimeLapseForegroundService : Service
 
     private void StopCapture()
     {
-        _cts?.Cancel();
-        _cts?.Dispose();
+        try
+        {
+            _cts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
         _cts = null;
-
-        _cameraCapture?.Dispose();
-        _cameraCapture = null;
-
         ReleaseWakeLock();
         _stateStore.MarkStopped();
     }

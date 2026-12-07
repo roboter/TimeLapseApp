@@ -6,7 +6,8 @@ public sealed record SavedPhotoInfo(
     string DisplayPath,
     string? FilePath,
     AndroidUri? ContentUri,
-    long SizeBytes);
+    long SizeBytes,
+    byte[] JpegBytes);
 
 /// <summary>
 /// Persists captured JPEG image bytes and queries available storage space.

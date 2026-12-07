@@ -11,7 +11,7 @@ public interface ICaptureStateStore
     event Action<CaptureStatus>? Changed;
 
     void RefreshStorageEstimate(long availableBytes);
-    void MarkStarted(int intervalSeconds, bool useFrontCamera, long availableBytes);
+    void MarkStarted(int intervalSeconds, string? cameraId, string cameraLabel, long availableBytes);
     void RecordCaptureSuccess(SavedPhotoInfo photo, long availableBytes);
     void RecordCaptureError(string errorMessage);
     void MarkStopped();

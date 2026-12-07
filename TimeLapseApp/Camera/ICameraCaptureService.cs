@@ -7,5 +7,5 @@ namespace TimeLapseApp.Camera;
 /// </summary>
 public interface ICameraCaptureService : IDisposable
 {
-    Task<SavedPhotoInfo> CapturePhotoAsync(bool useFrontCamera = false, CancellationToken cancellationToken = default);
+    Task<SavedPhotoInfo> CapturePhotoAsync(string? cameraId = null, CancellationToken cancellationToken = default);
 }

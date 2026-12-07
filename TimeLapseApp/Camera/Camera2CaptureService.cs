@@ -28,7 +28,7 @@ public sealed class Camera2CaptureService : ICameraCaptureService
     private SurfaceTexture? _dummySurfaceTexture;
     private Surface? _dummySurface;
     private int _sensorOrientation;
-    private bool _activeUseFrontCamera;
+    private string? _activeCameraId;
     private bool _disposed;
 
     private TaskCompletionSource<SavedPhotoInfo>? _pendingSaveTcs;
@@ -39,14 +39,14 @@ public sealed class Camera2CaptureService : ICameraCaptureService
         _storage = storage;
     }
 
-    public async Task<SavedPhotoInfo> CapturePhotoAsync(bool useFrontCamera = false, CancellationToken cancellationToken = default)
+    public async Task<SavedPhotoInfo> CapturePhotoAsync(string? cameraId = null, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
         await _captureLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await EnsureSessionAsync(useFrontCamera, cancellationToken).ConfigureAwait(false);
+            await EnsureSessionAsync(cameraId, cancellationToken).ConfigureAwait(false);
 
             if (_cameraDevice is null || _captureSession is null || _imageReader?.Surface is null)
                 throw new InvalidOperationException("Camera session is not initialized.");
@@ -80,20 +80,20 @@ public sealed class Camera2CaptureService : ICameraCaptureService
         }
     }
 
-    private async Task EnsureSessionAsync(bool useFrontCamera, CancellationToken cancellationToken)
+    private async Task EnsureSessionAsync(string? requestedCameraId, CancellationToken cancellationToken)
     {
-        if (_cameraDevice is not null && _captureSession is not null && _activeUseFrontCamera == useFrontCamera)
+        var manager = (CameraManager?)_context.GetSystemService(Context.CameraService)
+            ?? throw new InvalidOperationException("CameraManager service is unavailable.");
+
+        var resolvedId = SelectCameraId(manager, requestedCameraId);
+        if (_cameraDevice is not null && _captureSession is not null && _activeCameraId == resolvedId)
             return;
 
         ResetSession();
         StartBackgroundThread();
 
-        var manager = (CameraManager?)_context.GetSystemService(Context.CameraService)
-            ?? throw new InvalidOperationException("CameraManager service is unavailable.");
-
-        var cameraId = SelectCameraId(manager, useFrontCamera);
-        _activeUseFrontCamera = useFrontCamera;
-        var characteristics = manager.GetCameraCharacteristics(cameraId);
+        _activeCameraId = resolvedId;
+        var characteristics = manager.GetCameraCharacteristics(resolvedId);
         _sensorOrientation = (int)(characteristics.Get(CameraCharacteristics.SensorOrientation) ?? 0);
 
         var jpegSize = SelectJpegSize(characteristics);
@@ -104,7 +104,7 @@ public sealed class Camera2CaptureService : ICameraCaptureService
         _dummySurfaceTexture.SetDefaultBufferSize(640, 480);
         _dummySurface = new Surface(_dummySurfaceTexture);
 
-        _cameraDevice = await OpenCameraAsync(manager, cameraId, cancellationToken).ConfigureAwait(false);
+        _cameraDevice = await OpenCameraAsync(manager, resolvedId, cancellationToken).ConfigureAwait(false);
         _captureSession = await CreateSessionAsync(_cameraDevice, _dummySurface, _imageReader.Surface!, cancellationToken).ConfigureAwait(false);
 
         var previewRequest = _cameraDevice.CreateCaptureRequest(CameraTemplate.Preview);
@@ -143,18 +143,20 @@ public sealed class Camera2CaptureService : ICameraCaptureService
         }
     }
 
-    private static string SelectCameraId(CameraManager manager, bool useFrontCamera)
+    private static string SelectCameraId(CameraManager manager, string? requestedCameraId)
     {
         var ids = manager.GetCameraIdList();
         if (ids.Length == 0)
             throw new InvalidOperationException("No cameras found on this device.");
 
-        var desiredFacing = useFrontCamera ? (int)LensFacing.Front : (int)LensFacing.Back;
+        if (!string.IsNullOrEmpty(requestedCameraId) && ids.Contains(requestedCameraId))
+            return requestedCameraId;
+
         foreach (var id in ids)
         {
             var characteristics = manager.GetCameraCharacteristics(id);
             var facing = characteristics.Get(CameraCharacteristics.LensFacing);
-            if (facing is Java.Lang.Integer facingInt && facingInt.IntValue() == desiredFacing)
+            if (facing is Java.Lang.Integer facingInt && facingInt.IntValue() == (int)LensFacing.Back)
                 return id;
         }
 

@@ -2,11 +2,12 @@ using Android;
 using Android.Content;
 using Android.Content.PM;
 using Android.Graphics;
+using TimeLapseApp.Camera;
 using TimeLapseApp.Services;
 
 namespace TimeLapseApp.UI;
 
-[Activity(Label = "@string/app_name", MainLauncher = true)]
+[Activity(Label = "@string/app_name", MainLauncher = true, Theme = "@android:style/Theme.Material.NoActionBar")]
 public class MainActivity : Activity
 {
     private const int RequestPermissionsCode = 100;
@@ -20,11 +21,12 @@ public class MainActivity : Activity
     private TextView? _intervalLabel;
     private SeekBar? _intervalSeekBar;
     private Spinner? _cameraSpinner;
-    private Button? _startButton;
-    private Button? _stopButton;
+    private ImageButton? _captureToggleButton;
 
     private int _selectedIntervalSeconds = 5;
-    private bool _selectedFrontCamera;
+    private IReadOnlyList<CameraOption> _cameraOptions = [];
+    private string? _selectedCameraId;
+    private string _selectedCameraLabel = "Back Camera";
     private bool _suppressSpinnerEvents = true;
     private string _loadedPreviewPath = string.Empty;
 
@@ -32,6 +34,9 @@ public class MainActivity : Activity
     {
         base.OnCreate(savedInstanceState);
         SetContentView(Resource.Layout.activity_main);
+
+        Window?.SetStatusBarColor(Color.ParseColor("#0D1117"));
+        Window?.SetNavigationBarColor(Color.ParseColor("#0D1117"));
 
         _previewImage = FindViewById<ImageView>(Resource.Id.previewImage);
         _statusText = FindViewById<TextView>(Resource.Id.statusText);
@@ -41,8 +46,7 @@ public class MainActivity : Activity
         _intervalLabel = FindViewById<TextView>(Resource.Id.intervalLabel);
         _intervalSeekBar = FindViewById<SeekBar>(Resource.Id.intervalSeekBar);
         _cameraSpinner = FindViewById<Spinner>(Resource.Id.cameraSpinner);
-        _startButton = FindViewById<Button>(Resource.Id.startButton);
-        _stopButton = FindViewById<Button>(Resource.Id.stopButton);
+        _captureToggleButton = FindViewById<ImageButton>(Resource.Id.captureToggleButton);
 
         SetupControls();
 
@@ -63,7 +67,16 @@ public class MainActivity : Activity
     {
         var current = _stateStore.Current;
         _selectedIntervalSeconds = current.IntervalSeconds;
-        _selectedFrontCamera = current.UseFrontCamera;
+        _cameraOptions = CameraDiscovery.GetAvailableCameras(this);
+
+        if (_cameraOptions.Count > 0)
+        {
+            var initialOption = _cameraOptions.FirstOrDefault(c => c.CameraId == current.CameraId)
+                ?? _cameraOptions.FirstOrDefault(c => c.IsBackFacing)
+                ?? _cameraOptions[0];
+            _selectedCameraId = initialOption.CameraId;
+            _selectedCameraLabel = initialOption.DisplayName;
+        }
 
         if (_intervalSeekBar is not null)
         {
@@ -87,34 +100,58 @@ public class MainActivity : Activity
 
         if (_cameraSpinner is not null)
         {
+            var labels = _cameraOptions.Count > 0
+                ? _cameraOptions.Select(c => c.DisplayName).ToArray()
+                : new[] { "Default Camera" };
+
             var adapter = new ArrayAdapter<string>(
                 this,
                 Android.Resource.Layout.SimpleSpinnerItem,
-                new[] { "Back Camera", "Front Camera" });
+                labels);
             adapter.SetDropDownViewResource(Android.Resource.Layout.SimpleSpinnerDropDownItem);
             _cameraSpinner.Adapter = adapter;
-            _cameraSpinner.SetSelection(_selectedFrontCamera ? 1 : 0);
+
+            var selectedIndex = 0;
+            if (!string.IsNullOrEmpty(_selectedCameraId))
+            {
+                for (var i = 0; i < _cameraOptions.Count; i++)
+                {
+                    if (_cameraOptions[i].CameraId == _selectedCameraId)
+                    {
+                        selectedIndex = i;
+                        break;
+                    }
+                }
+            }
+
+            _cameraSpinner.SetSelection(selectedIndex);
             _cameraSpinner.ItemSelected += (_, args) =>
             {
-                if (_suppressSpinnerEvents)
+                if (_suppressSpinnerEvents || args.Position < 0 || args.Position >= _cameraOptions.Count)
                     return;
 
-                var useFront = args.Position == 1;
-                if (useFront == _selectedFrontCamera)
+                var chosen = _cameraOptions[args.Position];
+                if (chosen.CameraId == _selectedCameraId)
                     return;
 
-                _selectedFrontCamera = useFront;
+                _selectedCameraId = chosen.CameraId;
+                _selectedCameraLabel = chosen.DisplayName;
                 if (_stateStore.Current.IsRunning)
                     StartCaptureService();
             };
             _cameraSpinner.Post(() => _suppressSpinnerEvents = false);
         }
 
-        if (_startButton is not null)
-            _startButton.Click += (_, _) => EnsurePermissionsAndStart();
-
-        if (_stopButton is not null)
-            _stopButton.Click += (_, _) => StopCaptureService();
+        if (_captureToggleButton is not null)
+        {
+            _captureToggleButton.Click += (_, _) =>
+            {
+                if (_stateStore.Current.IsRunning)
+                    StopCaptureService();
+                else
+                    EnsurePermissionsAndStart();
+            };
+        }
     }
 
     private void EnsurePermissionsAndStart()
@@ -123,6 +160,12 @@ public class MainActivity : Activity
 
         if (CheckSelfPermission(Manifest.Permission.Camera) != Permission.Granted)
             missing.Add(Manifest.Permission.Camera);
+
+        if (!OperatingSystem.IsAndroidVersionAtLeast(29) &&
+            CheckSelfPermission(Manifest.Permission.WriteExternalStorage) != Permission.Granted)
+        {
+            missing.Add(Manifest.Permission.WriteExternalStorage);
+        }
 
         if (OperatingSystem.IsAndroidVersionAtLeast(33) &&
             CheckSelfPermission(Manifest.Permission.PostNotifications) != Permission.Granted)
@@ -161,7 +204,8 @@ public class MainActivity : Activity
         var intent = new Intent(this, typeof(TimeLapseForegroundService));
         intent.SetAction(TimeLapseForegroundService.ActionStart);
         intent.PutExtra(TimeLapseForegroundService.ExtraIntervalSeconds, _selectedIntervalSeconds);
-        intent.PutExtra(TimeLapseForegroundService.ExtraUseFrontCamera, _selectedFrontCamera);
+        intent.PutExtra(TimeLapseForegroundService.ExtraCameraId, _selectedCameraId);
+        intent.PutExtra(TimeLapseForegroundService.ExtraCameraLabel, _selectedCameraLabel);
 
         if (OperatingSystem.IsAndroidVersionAtLeast(26))
             StartForegroundService(intent);
@@ -182,11 +226,10 @@ public class MainActivity : Activity
     {
         if (_statusText is not null)
         {
-            var lensName = status.UseFrontCamera ? "Front" : "Back";
             if (!string.IsNullOrEmpty(status.LastError))
                 _statusText.Text = $"Error: {status.LastError}";
             else if (status.IsRunning)
-                _statusText.Text = $"Auto-capturing ({lensName}) every {FormatInterval(status.IntervalSeconds)}";
+                _statusText.Text = $"Auto-capturing ({status.CameraLabel}) every {FormatInterval(status.IntervalSeconds)}";
             else
                 _statusText.Text = "Capture stopped";
         }
@@ -213,11 +256,14 @@ public class MainActivity : Activity
                 ? "Waiting for first photo..."
                 : $"Last saved: {status.LastSavedPath}";
 
-        if (_startButton is not null)
-            _startButton.Enabled = !status.IsRunning;
-
-        if (_stopButton is not null)
-            _stopButton.Enabled = status.IsRunning;
+        if (_captureToggleButton is not null)
+        {
+            _captureToggleButton.SetImageResource(
+                status.IsRunning ? Resource.Drawable.ic_stop : Resource.Drawable.ic_play);
+            _captureToggleButton.ContentDescription = status.IsRunning
+                ? "Stop automatic capture"
+                : "Start automatic capture";
+        }
 
         LoadPreviewIfNeeded(status);
     }
@@ -231,12 +277,13 @@ public class MainActivity : Activity
             return;
 
         _loadedPreviewPath = status.LastSavedPath;
+        var jpegBytes = status.LastJpegBytes;
         var filePath = status.LastFilePath;
         var contentUri = status.LastContentUri;
 
         Task.Run(() =>
         {
-            var bitmap = DecodeThumbnail(filePath, contentUri);
+            var bitmap = DecodeThumbnail(jpegBytes, filePath, contentUri);
             if (bitmap is null)
                 return;
 
@@ -248,11 +295,14 @@ public class MainActivity : Activity
         });
     }
 
-    private Bitmap? DecodeThumbnail(string? filePath, Android.Net.Uri? contentUri)
+    private Bitmap? DecodeThumbnail(byte[]? jpegBytes, string? filePath, Android.Net.Uri? contentUri)
     {
         try
         {
-            var options = new BitmapFactory.Options { InSampleSize = 4 };
+            var options = new BitmapFactory.Options { InSampleSize = 8 };
+            if (jpegBytes is { Length: > 0 })
+                return BitmapFactory.DecodeByteArray(jpegBytes, 0, jpegBytes.Length, options);
+
             if (!string.IsNullOrEmpty(filePath) && File.Exists(filePath))
                 return BitmapFactory.DecodeFile(filePath, options);
 

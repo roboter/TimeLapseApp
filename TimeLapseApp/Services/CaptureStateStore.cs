@@ -23,12 +23,13 @@ public sealed class CaptureStateStore : ICaptureStateStore
     public void RefreshStorageEstimate(long availableBytes) =>
         Update(s => s with { AvailableStorageBytes = availableBytes });
 
-    public void MarkStarted(int intervalSeconds, bool useFrontCamera, long availableBytes) =>
+    public void MarkStarted(int intervalSeconds, string? cameraId, string cameraLabel, long availableBytes) =>
         Update(s => s with
         {
             IsRunning = true,
             IntervalSeconds = intervalSeconds,
-            UseFrontCamera = useFrontCamera,
+            CameraId = cameraId,
+            CameraLabel = cameraLabel,
             AvailableStorageBytes = availableBytes,
             LastError = null
         });
@@ -46,6 +47,7 @@ public sealed class CaptureStateStore : ICaptureStateStore
                 LastSavedPath = photo.DisplayPath,
                 LastFilePath = photo.FilePath,
                 LastContentUri = photo.ContentUri,
+                LastJpegBytes = photo.JpegBytes,
                 AveragePhotoBytes = avgBytes,
                 AvailableStorageBytes = availableBytes,
                 LastError = null
